@@ -11,7 +11,7 @@ import io
 import sqlite3
 import pyperclip
 import geocoder
-from PIL import Image, ImageTk
+from PIL import Image
 from typing import Callable, List, Dict, Union, Tuple
 from functools import partial
 
@@ -32,6 +32,7 @@ class TkinterMapView(tkinter.Frame):
                  database_path: str = None,
                  use_database_only: bool = False,
                  max_zoom: int = 19,
+                 mouse_zoom_sensitivity: float = .1,
                  **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -119,9 +120,9 @@ class TkinterMapView(tkinter.Frame):
         self.canvas_path_list: List[CanvasPath] = []
         self.canvas_polygon_list: List[CanvasPolygon] = []
 
-        self.tile_image_cache: Dict[str, PIL.ImageTk.PhotoImage] = {}
-        self.empty_tile_image = ImageTk.PhotoImage(Image.new("RGB", (self.tile_size, self.tile_size), (190, 190, 190)))  # used for zooming and moving
-        self.not_loaded_tile_image = ImageTk.PhotoImage(Image.new("RGB", (self.tile_size, self.tile_size), (250, 250, 250)))  # only used when image not found on tile server
+        self.tile_image_cache: Dict[str, Image] = {}
+        self.empty_tile_image = Image.new("RGB", (self.tile_size, self.tile_size), (190, 190, 190))  # used for zooming and moving
+        self.not_loaded_tile_image = Image.new("RGB", (self.tile_size, self.tile_size), (250, 250, 250))  # only used when image not found on tile server
 
         # tile server and database
         self.tile_server = "https://a.tile.openstreetmap.org/{z}/{x}/{y}.png"
@@ -130,6 +131,7 @@ class TkinterMapView(tkinter.Frame):
         self.overlay_tile_server: Union[str, None] = None
         self.max_zoom = max_zoom  # should be set according to tile server max zoom
         self.min_zoom: int = math.ceil(math.log2(math.ceil(self.width / self.tile_size)))  # min zoom at which map completely fills widget
+        self.mouse_zoom_sensitivity: float = mouse_zoom_sensitivity
 
         # pre caching for smoother movements (load tile images into cache at a certain radius around the pre_cache_position)
         self.pre_cache_position: Union[Tuple[float, float], None] = None
@@ -250,7 +252,7 @@ class TkinterMapView(tkinter.Frame):
         self.tile_size = tile_size
         self.min_zoom = math.ceil(math.log2(math.ceil(self.width / self.tile_size)))
         self.tile_server = tile_server
-        self.tile_image_cache: Dict[str, PIL.ImageTk.PhotoImage] = {}
+        self.tile_image_cache: Dict[str, Image] = {}
         self.canvas.delete("tile")
         self.image_load_queue_results = []
         self.draw_initial_array()
@@ -462,7 +464,7 @@ class TkinterMapView(tkinter.Frame):
                 for key in keys_to_delete:
                     del self.tile_image_cache[key]
 
-    def request_image(self, zoom: int, x: int, y: int, db_cursor=None) -> ImageTk.PhotoImage:
+    def request_image(self, zoom: int, x: int, y: int, db_cursor=None) -> Image:
 
         # if database is available check first if tile is in database, if not try to use server
         if db_cursor is not None:
@@ -473,9 +475,8 @@ class TkinterMapView(tkinter.Frame):
 
                 if result is not None:
                     image = Image.open(io.BytesIO(result[0]))
-                    image_tk = ImageTk.PhotoImage(image)
-                    self.tile_image_cache[f"{zoom}{x}{y}"] = image_tk
-                    return image_tk
+                    self.tile_image_cache[f"{zoom}{x}{y}"] = image
+                    return image
                 elif self.use_database_only:
                     return self.empty_tile_image
                 else:
@@ -506,13 +507,11 @@ class TkinterMapView(tkinter.Frame):
 
                 image.paste(image_overlay, (0, 0), image_overlay)
 
-            if self.running:
-                image_tk = ImageTk.PhotoImage(image)
-            else:
+            if not self.running:
                 return self.empty_tile_image
 
-            self.tile_image_cache[f"{zoom}{x}{y}"] = image_tk
-            return image_tk
+            self.tile_image_cache[f"{zoom}{x}{y}"] = image
+            return image
 
         except PIL.UnidentifiedImageError:  # image does not exist for given coordinates
             self.tile_image_cache[f"{zoom}{x}{y}"] = self.empty_tile_image
@@ -729,7 +728,7 @@ class TkinterMapView(tkinter.Frame):
             # draw all canvas tiles
             for x_pos in range(len(self.canvas_tile_array)):
                 for y_pos in range(len(self.canvas_tile_array[0])):
-                    self.canvas_tile_array[x_pos][y_pos].draw()
+                    self.canvas_tile_array[x_pos][y_pos].draw(image_update=called_after_zoom)
 
             # draw other objects on canvas
             for marker in self.canvas_marker_list:
@@ -769,12 +768,14 @@ class TkinterMapView(tkinter.Frame):
             self.pre_cache_position = (round((self.upper_left_tile_pos[0] + self.lower_right_tile_pos[0]) / 2),
                                        round((self.upper_left_tile_pos[1] + self.lower_right_tile_pos[1]) / 2))
 
-            self.draw_move(called_after_zoom=True)
-
     def mouse_move(self, event):
+        scale = self.zoom - round(self.zoom)
+        scale *= 1 if scale > 0 else .5
+        scale += 1
+
         # calculate moving difference from last mouse position
-        mouse_move_x = self.last_mouse_down_position[0] - event.x
-        mouse_move_y = self.last_mouse_down_position[1] - event.y
+        mouse_move_x = (self.last_mouse_down_position[0] - event.x) / scale
+        mouse_move_y = (self.last_mouse_down_position[1] - event.y) / scale
 
         # set move velocity for movement fading out
         delta_t = time.time() - self.last_mouse_down_time
@@ -786,7 +787,9 @@ class TkinterMapView(tkinter.Frame):
         # save current mouse position for next move event
         self.last_mouse_down_position = (event.x, event.y)
         self.last_mouse_down_time = time.time()
+        self.move(mouse_move_x, mouse_move_y)
 
+    def move(self, mouse_move_x, mouse_move_y, called_after_zoom: bool = False):
         # calculate exact tile size of widget
         tile_x_range = self.lower_right_tile_pos[0] - self.upper_left_tile_pos[0]
         tile_y_range = self.lower_right_tile_pos[1] - self.upper_left_tile_pos[1]
@@ -800,7 +803,7 @@ class TkinterMapView(tkinter.Frame):
         self.upper_left_tile_pos = (self.upper_left_tile_pos[0] + tile_move_x, self.upper_left_tile_pos[1] + tile_move_y)
 
         self.check_map_border_crossing()
-        self.draw_move()
+        self.draw_move(called_after_zoom)
 
     def mouse_click(self, event):
         self.fading_possible = False
@@ -868,6 +871,10 @@ class TkinterMapView(tkinter.Frame):
         current_deg_mouse_position = osm_to_decimal(mouse_tile_pos_x,
                                                     mouse_tile_pos_y,
                                                     round(self.zoom))
+
+        old_scale = self.zoom - round(self.zoom)
+        old_scale *= 1 if old_scale > 0 else .5
+        old_scale += 1
         self.zoom = zoom
 
         if self.zoom > self.max_zoom:
@@ -875,33 +882,51 @@ class TkinterMapView(tkinter.Frame):
         if self.zoom < self.min_zoom:
             self.zoom = self.min_zoom
 
-        current_tile_mouse_position = decimal_to_osm(*current_deg_mouse_position, round(self.zoom))
+        scale = self.zoom - round(self.zoom)
+        scale *= 1 if scale > 0 else .5
+        scale += 1
+        dx = ((self.width / old_scale) - (self.width / scale)) * relative_pointer_x
+        dy = ((self.height / old_scale) - (self.height / scale)) * relative_pointer_y
 
-        self.upper_left_tile_pos = (current_tile_mouse_position[0] - relative_pointer_x * (self.width / self.tile_size),
-                                    current_tile_mouse_position[1] - relative_pointer_y * (self.height / self.tile_size))
+        if round(self.zoom) != round(self.last_zoom) or self.zoom == self.last_zoom:
 
-        self.lower_right_tile_pos = (current_tile_mouse_position[0] + (1 - relative_pointer_x) * (self.width / self.tile_size),
-                                     current_tile_mouse_position[1] + (1 - relative_pointer_y) * (self.height / self.tile_size))
+            current_tile_mouse_position = decimal_to_osm(*current_deg_mouse_position, round(self.zoom))
+
+            self.upper_left_tile_pos = (
+                current_tile_mouse_position[0] - relative_pointer_x * (self.width / self.tile_size),
+                current_tile_mouse_position[1] - relative_pointer_y * (self.height / self.tile_size))
+
+            self.lower_right_tile_pos = (
+                current_tile_mouse_position[0] + (1 - relative_pointer_x) * (self.width / self.tile_size),
+                current_tile_mouse_position[1] + (1 - relative_pointer_y) * (self.height / self.tile_size))
 
         if round(self.zoom) != round(self.last_zoom):
             self.check_map_border_crossing()
             self.draw_zoom()
-            self.last_zoom = round(self.zoom)
+            self.last_zoom = self.zoom
+
+            factor = .5 if scale > 1 else 2
+            dx = ((self.width / old_scale) - ((self.width / scale) * factor)) * relative_pointer_x
+            dy = ((self.height / old_scale) - ((self.height / scale) * factor)) * relative_pointer_y
+            self.move(dx / 2, dy / 2, called_after_zoom=True)
+
+        else:
+            self.move(dx, dy, called_after_zoom=True)
 
     def mouse_zoom(self, event):
         relative_mouse_x = event.x / self.width  # mouse pointer position on map (x=[0..1], y=[0..1])
         relative_mouse_y = event.y / self.height
 
         if sys.platform == "darwin":
-            new_zoom = self.zoom + event.delta * 0.1
+            new_zoom = self.zoom + event.delta * 0.1 * self.mouse_zoom_sensitivity
         elif sys.platform.startswith("win"):
-            new_zoom = self.zoom + event.delta * 0.01
+            new_zoom = self.zoom + event.delta * 0.01 * self.mouse_zoom_sensitivity
         elif event.num == 4:
-            new_zoom = self.zoom + 1
+            new_zoom = self.zoom + 1 * self.mouse_zoom_sensitivity
         elif event.num == 5:
-            new_zoom = self.zoom - 1
+            new_zoom = self.zoom - 1 * self.mouse_zoom_sensitivity
         else:
-            new_zoom = self.zoom + event.delta * 0.1
+            new_zoom = self.zoom + event.delta * 0.1 * self.mouse_zoom_sensitivity
 
         self.set_zoom(new_zoom, relative_pointer_x=relative_mouse_x, relative_pointer_y=relative_mouse_y)
 

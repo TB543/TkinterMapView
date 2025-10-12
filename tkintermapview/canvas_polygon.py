@@ -76,6 +76,13 @@ class CanvasPolygon:
         canvas_pos_x = ((tile_position[0] - self.map_widget.upper_left_tile_pos[0]) / widget_tile_width) * self.map_widget.width
         canvas_pos_y = ((tile_position[1] - self.map_widget.upper_left_tile_pos[1]) / widget_tile_height) * self.map_widget.height
 
+        scale = self.map_widget.zoom - round(self.map_widget.zoom)
+        scale *= 1 if scale > 0 else .5
+        scale += 1
+
+        canvas_pos_x *= scale
+        canvas_pos_y *= scale
+
         return canvas_pos_x, canvas_pos_y
 
     def draw(self, move=False):
